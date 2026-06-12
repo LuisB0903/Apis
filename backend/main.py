@@ -9,6 +9,7 @@ from bson.errors import InvalidId
 from typing import Optional
 import os
 from datetime import datetime
+from chromadb_mongo_sync import search_games as chroma_search_games, add_single_game_to_chroma
 
 # ─────────────────────────────────────────────────────────────
 #  CONEXIÓN A MONGODB
@@ -111,33 +112,33 @@ class GameOut(BaseModel):
 def doc_to_out(doc: dict) -> dict:
     """Convierte un documento MongoDB al formato de salida."""
     return {
-        "id": str(doc["_id"]),
-        "type": doc["type"],
-        "name": doc["name"],
-        "steam_appid": doc["steam_appid"],
-        "required_age": doc["required_age"],
-        "is_free": doc["is_free"],
-        "dlc": doc["dlc"],
-        "detailed_description": doc["detailed_description"],
-        "about_the_game": doc["about_the_game"],
-        "short_description": doc["short_description"],
-        "spported_languages": doc["spported_languages"],
-        "reviews": doc["reviews"],
-        "header_image": doc["header_image"],
-        "capsule_image": doc["capsule_image"],
-        "capsule_imagev5": doc["capsule_imagev5"],
-        "website": doc["website"],
-        "pc_requirements": doc["pc_requirements"],
-        "mac_requirements": doc["mac_requirements"],
-        "linux_requirements": doc["linux_requirements"],
-        "developers": doc["developers"],
-        "publishers": doc["publishers"],
-        "price_overview": doc["price_overview"],
-        "platforms": doc["platforms"],
-        "categories": doc["categories"],
-        "genres": doc["genres"],
-        "created_at": doc["created_at"],
-        "updated_at": doc["updated_at"],
+        "id": str(doc.get("_id", "")),
+        "type": doc.get("type", ""),
+        "name": doc.get("name", ""),
+        "steam_appid": doc.get("steam_appid", 0),
+        "required_age": doc.get("required_age", 0),
+        "is_free": doc.get("is_free", False),
+        "dlc": doc.get("dlc", []),
+        "detailed_description": doc.get("detailed_description", ""),
+        "about_the_game": doc.get("about_the_game", ""),
+        "short_description": doc.get("short_description", ""),
+        "spported_languages": doc.get("spported_languages", ""),
+        "reviews": doc.get("reviews", ""),
+        "header_image": doc.get("header_image", ""),
+        "capsule_image": doc.get("capsule_image", ""),
+        "capsule_imagev5": doc.get("capsule_imagev5", ""),
+        "website": doc.get("website", ""),
+        "pc_requirements": doc.get("pc_requirements") if isinstance(doc.get("pc_requirements"), dict) else {},
+        "mac_requirements": doc.get("mac_requirements") if isinstance(doc.get("mac_requirements"), dict) else {},
+        "linux_requirements": doc.get("linux_requirements") if isinstance(doc.get("linux_requirements"), dict) else {},
+        "developers": doc.get("developers", []),
+        "publishers": doc.get("publishers", []),
+        "price_overview": doc.get("price_overview") if isinstance(doc.get("price_overview"), dict) else {},
+        "platforms": doc.get("platforms") if isinstance(doc.get("platforms"), dict) else {},
+        "categories": doc.get("categories", []),
+        "genres": doc.get("genres", []),
+        "created_at": doc.get("created_at", ""),
+        "updated_at": doc.get("updated_at", ""),
     }
 
 
@@ -163,3 +164,63 @@ def health():
     except Exception as e:
         raise HTTPException(status_code=503, detail=str(e))
 
+@app.post("/games", response_model=GameOut, status_code=status.HTTP_201_CREATED)
+def create_game(game: GameIn):
+    """Crear un nuevo juego en la base de datos."""
+    game_dict = game.model_dump()
+    game_dict["created_at"] = datetime.now().isoformat()
+    game_dict["updated_at"] = datetime.now().isoformat()
+    
+    try:
+        result = games.insert_one(game_dict)
+        game_dict["_id"] = result.inserted_id
+        
+        # Guardar en ChromaDB
+        add_single_game_to_chroma(game_dict)
+        
+        return doc_to_out(game_dict)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="El juego ya existe")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/games/search", response_model=list[GameOut])
+def search_games(
+    name: Optional[str] = None,
+    type: Optional[str] = None,
+    developer: Optional[str] = None,
+    genre: Optional[str] = None,
+    is_free: Optional[bool] = None,
+    limit: int = 10
+):
+    """Buscar juegos en la base de datos por varios parámetros."""
+    query = {}
+    if name:
+        query["name"] = {"$regex": name, "$options": "i"}
+    if type:
+        query["type"] = {"$regex": type, "$options": "i"}
+    if developer:
+        query["developers"] = {"$regex": developer, "$options": "i"}
+    if genre:
+        # Busca tanto en string suelto como en list de dicts
+        query["$or"] = [
+            {"genres.description": {"$regex": genre, "$options": "i"}},
+            {"genres": {"$regex": genre, "$options": "i"}}
+        ]
+    if is_free is not None:
+        query["is_free"] = is_free
+
+    try:
+        results = games.find(query).limit(limit)
+        return [doc_to_out(doc) for doc in results]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/games/chroma_search")
+def search_games_chroma(query: str, limit: int = 5):
+    """Buscar juegos utilizando búsqueda semántica vectorial en ChromaDB."""
+    try:
+        results = chroma_search_games(query, n_results=limit)
+        return results
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
