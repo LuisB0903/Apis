@@ -1,4 +1,3 @@
-
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -8,19 +7,39 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from typing import Optional
 import os
-from datetime import datetime
-from chromadb_mongo_sync import search_games as chroma_search_games, add_single_game_to_chroma
+from dotenv import load_dotenv
+import json
+import hashlib
+import redis
+from datetime import datetime, timedelta
+from chromadb_mongo_sync import (
+    search_games as chroma_search_games, 
+    add_single_game_to_chroma,
+    update_single_game_in_chroma,
+    delete_single_game_in_chroma
+)
+from fastapi import Depends
+from fastapi.security import OAuth2PasswordRequestForm
+from auth import (
+    UserCreate, Token, get_password_hash, verify_password, 
+    create_access_token, get_current_user, ACCESS_TOKEN_EXPIRE_MINUTES
+)
+
+load_dotenv()
 
 # ─────────────────────────────────────────────────────────────
-#  CONEXIÓN A MONGODB
+#  CONEXIÓN A MONGODB & REDIS
 # ─────────────────────────────────────────────────────────────
-MONGO_URI = "mongodb://admin:test1234@localhost:27017"
+try:
+    redis_client = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
+except Exception as e:
+    print("No se pudo conectar a Redis:", e)
+
+MONGO_URI = os.getenv("MONGO_URI")
 client     = MongoClient(MONGO_URI)
 db         = client["steam_games"]
 games      = db["games"]
-
-# Índice para evitar nombres duplicados
-# games.create_index("name", unique=True)
+users      = db["users"]
 
 # ─────────────────────────────────────────────────────────────
 #  APLICACIÓN
@@ -38,50 +57,45 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
 # ─────────────────────────────────────────────────────────────
 #  MODELOS PYDANTIC
-#  Definen qué datos acepta y devuelve la API.
-#  Son el "contrato" con el frontend.
 # ─────────────────────────────────────────────────────────────
 class GameIn(BaseModel):
-    """Lo que el frontend ENVÍA para crear/actualizar un juego."""
-    name: str = Field(..., min_length=2, max_length=100, description="Nombre del juego")
-    type: str = Field(..., min_length=2, max_length=100, description="Tipo de juego")
-    steam_appid: int = Field(..., ge=0, le=999999999, description="ID del juego en Steam")
-    required_age: int = Field(..., ge=0, le=18, description="Edad requerida para el juego")
-    is_free: bool = Field(..., description="Indica si el juego es gratuito")
-    dlc: list[int] = Field(..., description="Lista de DLCs del juego")
-    detailed_description: str = Field(..., min_length=2, max_length=1000, description="Descripción detallada del juego")
-    about_the_game: str = Field(..., min_length=2, max_length=1000, description="Descripción del juego")
-    short_description: str = Field(..., min_length=2, max_length=1000, description="Descripción corta del juego")
-    spported_languages: str = Field(..., min_length=2, max_length=1000, description="Idiomas soportados del juego")
-    reviews: str = Field(..., min_length=2, max_length=1000, description="Reseñas del juego")
-    header_image: str = Field(..., min_length=2, max_length=1000, description="Imagen del encabezado del juego")
-    capsule_image: str = Field(..., min_length=2, max_length=1000, description="Imagen de la cápsula del juego")
-    capsule_imagev5: str = Field(..., min_length=2, max_length=1000, description="Imagen de la cápsula del juego")
-    website: str = Field(..., min_length=2, max_length=1000, description="Sitio web del juego")
-    pc_requirements: dict = Field(..., description="Requisitos de PC del juego")
-    mac_requirements: dict = Field(..., description="Requisitos de Mac del juego")
-    linux_requirements: dict = Field(..., description="Requisitos de Linux del juego")
-    developers: list[str] = Field(..., description="Lista de desarrolladores del juego")
-    publishers: list[str] = Field(..., description="Lista de editores del juego")
-    price_overview: dict = Field(..., description="Resumen de precios del juego")
-    platforms: dict = Field(..., description="Plataformas del juego")
-    categories: list[dict] = Field(..., description="Categorías del juego")
-    genres:     list[dict] = Field(..., description="Géneros del juego")
+    name: str = Field(..., min_length=2, max_length=100)
+    type: str = Field(..., min_length=2, max_length=100)
+    steam_appid: int = Field(..., ge=0, le=999999999)
+    required_age: int = Field(..., ge=0, le=18)
+    is_free: bool
+    dlc: list[int]
+    detailed_description: str = Field(..., min_length=2, max_length=10000)
+    about_the_game: str = Field(..., min_length=2, max_length=10000)
+    short_description: str = Field(..., min_length=2, max_length=10000)
+    spported_languages: str = Field(..., min_length=2, max_length=10000)
+    reviews: str = Field(..., min_length=2, max_length=10000)
+    header_image: str = Field(..., min_length=2, max_length=10000)
+    capsule_image: str = Field(..., min_length=2, max_length=10000)
+    capsule_imagev5: str = Field(..., min_length=2, max_length=10000)
+    website: str = Field(..., min_length=2, max_length=10000)
+    pc_requirements: dict
+    mac_requirements: dict
+    linux_requirements: dict
+    developers: list[str]
+    publishers: list[str]
+    price_overview: dict
+    platforms: dict
+    categories: list[dict]
+    genres: list[dict]
 
     model_config = {"populate_by_name": True}
 
 class GameOut(BaseModel):
-    """Lo que la API DEVUELVE. Incluye el _id como string."""
-    id:         str
-    type:       str
-    name:       str
-    steam_appid:        int
+    id: str
+    type: str
+    name: str
+    steam_appid: int
     required_age: int
-    is_free:    bool
-    dlc:        list[int]
+    is_free: bool
+    dlc: list[int]
     detailed_description: str
     about_the_game: str
     short_description: str
@@ -99,7 +113,7 @@ class GameOut(BaseModel):
     price_overview: dict
     platforms: dict
     categories: list[dict]
-    genres:     list[dict]
+    genres: list[dict]
     created_at: str
     updated_at: str
 
@@ -110,7 +124,6 @@ class GameOut(BaseModel):
 # ─────────────────────────────────────────────────────────────
 
 def doc_to_out(doc: dict) -> dict:
-    """Convierte un documento MongoDB al formato de salida."""
     return {
         "id": str(doc.get("_id", "")),
         "type": doc.get("type", ""),
@@ -143,21 +156,18 @@ def doc_to_out(doc: dict) -> dict:
 
 
 def parse_id(id_str: str) -> ObjectId:
-    """Convierte string a ObjectId o lanza 404."""
     try:
         return ObjectId(id_str)
     except (InvalidId, Exception):
-        raise HTTPException(status_code=404, detail="Personaje no encontrado")
+        raise HTTPException(status_code=404, detail="ID inválido")
 
 
 # ─────────────────────────────────────────────────────────────
-#  ENDPOINTS
-#  Cada uno es un "verbo + ruta" = una acción del contrato REST
+#  ENDPOINTS CRUD & SEARCH
 # ─────────────────────────────────────────────────────────────
 
 @app.get("/health")
 def health():
-    """Verificar que la API y MongoDB están vivos."""
     try:
         client.admin.command("ping")
         return {"status": "ok", "mongodb": "connected"}
@@ -165,8 +175,7 @@ def health():
         raise HTTPException(status_code=503, detail=str(e))
 
 @app.post("/games", response_model=GameOut, status_code=status.HTTP_201_CREATED)
-def create_game(game: GameIn):
-    """Crear un nuevo juego en la base de datos."""
+def create_game(game: GameIn, current_user: str = Depends(get_current_user)):
     game_dict = game.model_dump()
     game_dict["created_at"] = datetime.now().isoformat()
     game_dict["updated_at"] = datetime.now().isoformat()
@@ -174,13 +183,46 @@ def create_game(game: GameIn):
     try:
         result = games.insert_one(game_dict)
         game_dict["_id"] = result.inserted_id
-        
-        # Guardar en ChromaDB
         add_single_game_to_chroma(game_dict)
-        
         return doc_to_out(game_dict)
     except DuplicateKeyError:
         raise HTTPException(status_code=400, detail="El juego ya existe")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.put("/games/{game_id}", response_model=GameOut)
+def update_game(game_id: str, game: GameIn, current_user: str = Depends(get_current_user)):
+    obj_id = parse_id(game_id)
+        
+    game_dict = game.model_dump()
+    game_dict["updated_at"] = datetime.now().isoformat()
+    
+    existing = games.find_one({"_id": obj_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Juego no encontrado")
+        
+    game_dict["created_at"] = existing.get("created_at", datetime.now().isoformat())
+    
+    try:
+        games.replace_one({"_id": obj_id}, game_dict)
+        game_dict["_id"] = obj_id
+        update_single_game_in_chroma(game_dict)
+        return doc_to_out(game_dict)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/games/{game_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_game(game_id: str, current_user: str = Depends(get_current_user)):
+    obj_id = parse_id(game_id)
+        
+    existing = games.find_one({"_id": obj_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Juego no encontrado")
+        
+    try:
+        games.delete_one({"_id": obj_id})
+        delete_single_game_in_chroma(game_id)
+        return None
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -193,7 +235,6 @@ def search_games(
     is_free: Optional[bool] = None,
     limit: int = 10
 ):
-    """Buscar juegos en la base de datos por varios parámetros."""
     query = {}
     if name:
         query["name"] = {"$regex": name, "$options": "i"}
@@ -202,7 +243,6 @@ def search_games(
     if developer:
         query["developers"] = {"$regex": developer, "$options": "i"}
     if genre:
-        # Busca tanto en string suelto como en list de dicts
         query["$or"] = [
             {"genres.description": {"$regex": genre, "$options": "i"}},
             {"genres": {"$regex": genre, "$options": "i"}}
@@ -210,17 +250,81 @@ def search_games(
     if is_free is not None:
         query["is_free"] = is_free
 
+    query_params_str = f"{name}-{type}-{developer}-{genre}-{is_free}-{limit}"
+    cache_key = f"search:mongo:{hashlib.md5(query_params_str.encode()).hexdigest()}"
+    
+    try:
+        cached_result = redis_client.get(cache_key)
+        if cached_result:
+            return json.loads(cached_result)
+    except Exception:
+        pass
+
     try:
         results = games.find(query).limit(limit)
-        return [doc_to_out(doc) for doc in results]
+        final_results = [doc_to_out(doc) for doc in results]
+        
+        try:
+            redis_client.set(cache_key, json.dumps(final_results), ex=60)
+        except Exception:
+            pass
+            
+        return final_results
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/games/chroma_search")
 def search_games_chroma(query: str, limit: int = 5):
-    """Buscar juegos utilizando búsqueda semántica vectorial en ChromaDB."""
+    cache_key = f"search:chroma:{hashlib.md5(f'{query}-{limit}'.encode()).hexdigest()}"
+    
+    try:
+        cached_result = redis_client.get(cache_key)
+        if cached_result:
+            return json.loads(cached_result)
+    except Exception:
+        pass
+
     try:
         results = chroma_search_games(query, n_results=limit)
+        try:
+            redis_client.set(cache_key, json.dumps(results), ex=60)
+        except Exception:
+            pass
         return results
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# ─────────────────────────────────────────────────────────────
+#  ENDPOINTS DE AUTENTICACIÓN
+# ─────────────────────────────────────────────────────────────
+
+@app.post("/register", response_model=Token, status_code=status.HTTP_201_CREATED)
+def register(user: UserCreate):
+    if users.find_one({"username": user.username}):
+        raise HTTPException(status_code=400, detail="El usuario ya existe")
+    
+    hashed_password = get_password_hash(user.password)
+    user_dict = {"username": user.username, "hashed_password": hashed_password}
+    users.insert_one(user_dict)
+    
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user.username}, expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@app.post("/login", response_model=Token)
+def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
+    user = users.find_one({"username": form_data.username})
+    if not user or not verify_password(form_data.password, user["hashed_password"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Usuario o contraseña incorrectos",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user["username"]}, expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}

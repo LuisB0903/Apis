@@ -1,4 +1,5 @@
 import os
+from dotenv import load_dotenv
 import re
 import chromadb
 from pymongo import MongoClient
@@ -6,14 +7,14 @@ import dotenv
 from chromadb.utils import embedding_functions
 
 # Configuración de entorno
-dotenv.load_dotenv()
+load_dotenv()
+MONGO_URI = os.getenv("MONGO_URI")
 
 # --- Conexiones -----
 # Conectar a MongoDB
-# mongo_uri = dotenv.get_key('.env', 'MONGO_URI') or os.getenv('MONGO_URI', "mongodb://localhost:27017/")
-mongo = MongoClient("mongodb://admin:test1234@localhost:27017")
+mongo = MongoClient(MONGO_URI)
 
-# Conectar a ChromaDB (asumiendo que corre en localhost via Docker)
+# Conectar a ChromaDB
 chroma = chromadb.HttpClient(host="localhost", port=8000)
 
 # -- Configuración -------
@@ -32,8 +33,6 @@ def clean_html(raw_html):
     return cleantext.strip()
 
 # --- Función de Embedding ---
-# Usamos el modelo local de SentenceTransformers (como en chroma_old.py)
-# Tambien puedes cambiarlo por GoogleGeminiEmbeddingFunction si prefieres usar API keys (como en chromadb2.py)
 print("Cargando función de embedding...")
 ef = embedding_functions.SentenceTransformerEmbeddingFunction(
     model_name="all-MiniLM-L6-v2"
@@ -114,7 +113,6 @@ def sync_mongo_to_chroma():
         developer_str = ", ".join(parsed_devs)
         
         # Construir el texto base que se convertirá en vectores (embedding)
-        # Entre más rica y descriptiva sea esta cadena de texto, mejores serán las búsquedas.
         text_to_embed = f"Título del juego: {name}. Géneros: {genres_str}. Desarrollador: {developer_str}. Descripción detallada: {description}."
         
         # Metadatos para después hacer filtros estilo SQL (where) en ChromaDB
@@ -204,6 +202,73 @@ def add_single_game_to_chroma(doc: dict):
         print(f"Juego '{name}' añadido exitosamente a ChromaDB.")
     except Exception as e:
         print(f"Error añadiendo '{name}' a ChromaDB: {e}")
+
+def update_single_game_in_chroma(doc: dict):
+    """Actualiza un juego existente en ChromaDB (ej: desde un PUT /games)."""
+    if not chroma_collection:
+        return
+        
+    doc_id = str(doc.get('_id'))
+    name = doc.get('name', 'Juego Desconocido')
+    
+    raw_desc = doc.get('detailed_description', '')
+    if not raw_desc:
+        raw_desc = doc.get('short_description', '')
+    description = clean_html(raw_desc)
+    
+    # Extraer géneros
+    genres = doc.get('genres', [])
+    parsed_genres = []
+    if isinstance(genres, list):
+        for g in genres:
+            if isinstance(g, dict):
+                parsed_genres.append(str(g.get('description', g)))
+            else:
+                parsed_genres.append(str(g))
+    else:
+        parsed_genres.append(str(genres))
+    genres_str = ", ".join(parsed_genres)
+    
+    # Extraer desarrollador
+    developers = doc.get('developers', [])
+    parsed_devs = []
+    if isinstance(developers, list):
+        for d in developers:
+            if isinstance(d, dict):
+                parsed_devs.append(str(d.get('name', d)))
+            else:
+                parsed_devs.append(str(d))
+    else:
+        parsed_devs.append(str(developers))
+    developer_str = ", ".join(parsed_devs)
+    
+    text_to_embed = f"Título del juego: {name}. Géneros: {genres_str}. Desarrollador: {developer_str}. Descripción detallada: {description}."
+    
+    metadata = {
+        "name": name,
+        "genres": genres_str,
+        "developer": developer_str
+    }
+    
+    try:
+        chroma_collection.update(
+            documents=[text_to_embed],
+            ids=[doc_id],
+            metadatas=[metadata]
+        )
+        print(f"Juego '{name}' actualizado exitosamente en ChromaDB.")
+    except Exception as e:
+        print(f"Error actualizando '{name}' en ChromaDB: {e}")
+
+def delete_single_game_in_chroma(doc_id: str):
+    """Elimina un juego de ChromaDB por su ID."""
+    if not chroma_collection:
+        return
+    try:
+        chroma_collection.delete(ids=[doc_id])
+        print(f"Juego con ID '{doc_id}' eliminado exitosamente de ChromaDB.")
+    except Exception as e:
+        print(f"Error eliminando ID '{doc_id}' de ChromaDB: {e}")
 
 
 # --- Función de Búsqueda ---
